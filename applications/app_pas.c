@@ -41,6 +41,10 @@
 #define FILTER_SAMPLES					5
 #define RPM_FILTER_SAMPLES				8
 
+// Local sensor type definitions (to avoid modifying datatypes.h)
+#define PAS_SENSOR_TYPE_QUADRATURE		0
+#define PAS_SENSOR_TYPE_SINGLE_HALL		1
+
 // Threads
 static THD_FUNCTION(pas_thread, arg);
 __attribute__((section(".ram4"))) static THD_WORKING_AREA(pas_thread_wa, 512);
@@ -125,54 +129,94 @@ float app_pas_get_pedal_rpm(void) {
 
 void pas_event_handler(void) {
 #ifdef HW_PAS1_PORT
-	const int8_t QEM[] = {0,-1,1,2,1,0,2,-1,-1,2,0,1,2,1,-1,0}; // Quadrature Encoder Matrix
-	int8_t direction_qem;
-	uint8_t new_state;
-	static uint8_t old_state = 0;
+	// Static variables shared between both sensor types
+	static uint8_t old_pas1_level = 0;
 	static float old_timestamp = 0;
 	static float inactivity_time = 0;
 	static float period_filtered = 0;
+
+	// Variables for quadrature mode
+	static uint8_t old_state = 0;
 	static int32_t correct_direction_counter = 0;
 
-	uint8_t PAS1_level = palReadPad(HW_PAS1_PORT, HW_PAS1_PIN);
-	uint8_t PAS2_level = palReadPad(HW_PAS2_PORT, HW_PAS2_PIN);
-
-	new_state = PAS2_level * 2 + PAS1_level;
-	direction_qem = (float) QEM[old_state * 4 + new_state];
-	old_state = new_state;
-
-	// Require several quadrature events in the right direction to prevent vibrations from
-	// engging PAS
-	int8_t direction = (direction_conf * direction_qem);
-	
-	switch(direction) {
-		case 1: correct_direction_counter++; break;
-		case -1:correct_direction_counter = 0; break;
-	}
-
 	const float timestamp = (float)chVTGetSystemTimeX() / (float)CH_CFG_ST_FREQUENCY;
+	uint8_t PAS1_level = palReadPad(HW_PAS1_PORT, HW_PAS1_PIN);
 
-	// sensors are poorly placed, so use only one rising edge as reference
-	if( (new_state == 3) && (correct_direction_counter >= 4) ) {
-		float period = (timestamp - old_timestamp) * (float)config.magnets;
-		old_timestamp = timestamp;
+	if (config.sensor_type == PAS_SENSOR_TYPE_SINGLE_HALL) {
+		// ====== 3-WIRE SINGLE HALL SENSOR MODE ======
+		// Detect rising edge (0 -> 1 transition)
+		if (PAS1_level == 1 && old_pas1_level == 0) {
+			float period = (timestamp - old_timestamp) * (float)config.magnets;
+			old_timestamp = timestamp;
 
-		UTILS_LP_FAST(period_filtered, period, 1.0);
+			UTILS_LP_FAST(period_filtered, period, 1.0);
 
-		if(period_filtered < min_pedal_period) { //can't be that short, abort
-			return;
+			// Check if period is too short (noise/invalid)
+			if(period_filtered < min_pedal_period) {
+				old_pas1_level = PAS1_level;
+				return;
+			}
+
+			pedal_rpm = 60.0 / period_filtered;
+
+			// Apply direction based on invert_pedal_direction setting
+			pedal_rpm *= direction_conf;
+
+			inactivity_time = 0.0;
 		}
-		pedal_rpm = 60.0 / period_filtered;
-		pedal_rpm *= (direction_conf * (float)direction_qem);
-		inactivity_time = 0.0;
-		correct_direction_counter = 0;
-	}
-	else {
+
+		old_pas1_level = PAS1_level;
+
 		inactivity_time += 1.0 / (float)config.update_rate_hz;
 
-		//if no pedal activity, set RPM as zero
+		// If no pedal activity, set RPM as zero
 		if(inactivity_time > max_pulse_period) {
 			pedal_rpm = 0.0;
+		}
+
+	} else {
+		// ====== 4-WIRE QUADRATURE ENCODER MODE (ORIGINAL) ======
+		const int8_t QEM[] = {0,-1,1,2,1,0,2,-1,-1,2,0,1,2,1,-1,0}; // Quadrature Encoder Matrix
+		int8_t direction_qem;
+		uint8_t new_state;
+
+		uint8_t PAS2_level = palReadPad(HW_PAS2_PORT, HW_PAS2_PIN);
+
+		new_state = PAS2_level * 2 + PAS1_level;
+		direction_qem = (float) QEM[old_state * 4 + new_state];
+		old_state = new_state;
+
+		// Require several quadrature events in the right direction to prevent vibrations from
+		// engging PAS
+		int8_t direction = (direction_conf * direction_qem);
+
+		switch(direction) {
+			case 1: correct_direction_counter++; break;
+			case -1:correct_direction_counter = 0; break;
+		}
+
+		// sensors are poorly placed, so use only one rising edge as reference
+		if( (new_state == 3) && (correct_direction_counter >= 4) ) {
+			float period = (timestamp - old_timestamp) * (float)config.magnets;
+			old_timestamp = timestamp;
+
+			UTILS_LP_FAST(period_filtered, period, 1.0);
+
+			if(period_filtered < min_pedal_period) { //can't be that short, abort
+				return;
+			}
+			pedal_rpm = 60.0 / period_filtered;
+			pedal_rpm *= (direction_conf * (float)direction_qem);
+			inactivity_time = 0.0;
+			correct_direction_counter = 0;
+		}
+		else {
+			inactivity_time += 1.0 / (float)config.update_rate_hz;
+
+			//if no pedal activity, set RPM as zero
+			if(inactivity_time > max_pulse_period) {
+				pedal_rpm = 0.0;
+			}
 		}
 	}
 #endif
@@ -186,7 +230,10 @@ static THD_FUNCTION(pas_thread, arg) {
 
 #ifdef HW_PAS1_PORT
 	palSetPadMode(HW_PAS1_PORT, HW_PAS1_PIN, PAL_MODE_INPUT_PULLUP);
-	palSetPadMode(HW_PAS2_PORT, HW_PAS2_PIN, PAL_MODE_INPUT_PULLUP);
+	// Only initialize PAS2 for quadrature mode
+	if (config.sensor_type == PAS_SENSOR_TYPE_QUADRATURE) {
+		palSetPadMode(HW_PAS2_PORT, HW_PAS2_PIN, PAL_MODE_INPUT_PULLUP);
+	}
 #endif
 
 	is_running = true;
